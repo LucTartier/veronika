@@ -1,0 +1,70 @@
+name: Mettre à jour la liste des partitions
+
+# Se déclenche dès qu'un fichier est ajouté, modifié ou supprimé dans Partitions/
+# (sauf index.json lui-même), et peut aussi être lancé à la main depuis l'onglet Actions.
+on:
+  push:
+    paths:
+      - 'Partitions/**'
+      - '!Partitions/index.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-partitions-index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v5
+        with:
+          # dernière version de la branche, et non le commit exact du déclenchement
+          # (il peut avoir disparu si l'historique a été modifié entre-temps)
+          ref: ${{ github.ref_name }}
+
+      - name: Générer Partitions/index.json
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          racine = 'Partitions'
+          fichiers = []
+          for dossier, sous_dossiers, noms in os.walk(racine):
+              sous_dossiers.sort()
+              for nom in noms:
+                  if not nom.lower().endswith('.pdf'):
+                      continue
+                  chemin = os.path.join(dossier, nom)
+                  rel = os.path.relpath(chemin, racine).replace(os.sep, '/')
+                  fichiers.append({
+                      'fichier': rel,
+                      'titre': os.path.splitext(nom)[0],
+                      'taille': os.path.getsize(chemin),
+                  })
+
+          fichiers.sort(key=lambda f: f['fichier'].casefold())
+
+          with open(os.path.join(racine, 'index.json'), 'w', encoding='utf-8') as sortie:
+              json.dump(fichiers, sortie, ensure_ascii=False, indent=2)
+              sortie.write('\n')
+
+          print(f'{len(fichiers)} partition(s) dans index.json')
+          PY
+
+      - name: Enregistrer index.json s'il a changé
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Partitions/index.json
+          if git diff --cached --quiet; then
+            echo "index.json est déjà à jour."
+          else
+            git commit -m "Mise à jour automatique de la liste des partitions"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
