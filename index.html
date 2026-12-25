@@ -1,4 +1,4 @@
-<!-- Carnet de chants — version 1.3 — généré le 2026-12-24 à 20:03 UTC -->
+<!-- Carnet de chants — version 1.52 — généré le 2026-12-25 à 10:20 UTC -->
 <!DOCTYPE html>
 <html lang="fr" class="h-full">
 <head>
@@ -324,7 +324,7 @@
             Coller le texte du presse-papiers. Pour bien sélectionner des chansons, utilisez l'extension Firefox « Absolute Right Click &amp; Copy ».
         </span>
     </span>
-    <input type="file" id="fallbackFileInput" multiple accept=".txt" class="hidden">
+    <input type="file" id="fallbackFileInput" multiple accept=".txt,.pdf" class="hidden">
 
     <button id="toggleSidebarBtn" onclick="toggleSidebar()" class="flex items-center space-x-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 rounded-xl text-xs font-semibold transition" title="Masquer/Afficher le panneau des accords">
         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-600 dark:text-slate-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1518,9 +1518,9 @@
     function refreshSongSelect() {
         songSelect.innerHTML = songsDatabase.map((s, i) => `<option value="${i}">${esc(songLabel(s))}</option>`).join('');
         const multi = songsDatabase.length >= 2;
-        songSelect.classList.toggle('hidden', !multi);
-        songTitleEl.classList.toggle('hidden', multi);
-        songArtistEl.classList.toggle('hidden', multi);
+        songSelect.classList.add('hidden');
+                songTitleEl.classList.remove('hidden');
+        songArtistEl.classList.remove('hidden');
     }
 
     function setSongs(list) {
@@ -1740,6 +1740,9 @@
     });
 
     async function processFileList(files) {
+        const pdf = files.find(f => /\.pdf$/i.test(f.name));
+        if (pdf) return openPdf(pdf);
+        if (pdfMode) closePdf();
         const newSongs = [];
         for (let file of files) {
             if (file.name.endsWith('.txt')) {
@@ -2076,8 +2079,14 @@
     requestWakeLock();
 
     // ---------- Synchronisation de groupe (Firebase) — voir firebase_help.html ----------
-    // La configuration n'est pas dans ce fichier : elle est publiée par le site principal à partir d'un secret GitHub (voir secret.html).
-    const FIREBASE_CONFIG_URL = 'https://luctartier.github.io/chansons/firebase-config.json';
+    // Configuration Firebase (voir synchro_help.html)
+    const FIREBASE_CONFIG = {
+        apiKey: "AIzaSyCHluMsY09weyQCaNHuuknsAAJJP5nQCy0",
+		authDomain: "carnetchants.firebaseapp.com",
+		databaseURL: "https://carnetchants-default-rtdb.europe-west1.firebasedatabase.app",
+		projectId: "carnetchants",
+		appId: "1:96239503634:web:4c1aa06a20b2a2f773cbcb"
+    };
     const FB_SDK = 'https://www.gstatic.com/firebasejs/12.0.0/';
     const GROUP_MAX_AGE = 12 * 3600 * 1000;   // un groupe inactif depuis 12 h n'est plus proposé
     const syncClientId = Math.random().toString(36).slice(2);
@@ -2112,12 +2121,10 @@
 
     async function initFirebase() {
         if (fb) return fb;
-        const res = await fetch(FIREBASE_CONFIG_URL, { cache: 'no-store' });
-        const config = res.ok ? await res.json() : null;
-        if (!config || !config.apiKey || !config.databaseURL)
-            throw new Error("Firebase n'est pas configuré. Suivez les étapes de secret.html.");
+        if (!FIREBASE_CONFIG.apiKey || !FIREBASE_CONFIG.databaseURL)
+            throw new Error("Firebase n'est pas configuré. Suivez les étapes de synchro_help.html.");
         const [app, auth, db] = await Promise.all(['app', 'auth', 'database'].map(m => import(`${FB_SDK}firebase-${m}.js`)));
-        const instance = app.getApps()[0] || app.initializeApp(config);
+        const instance = app.getApps()[0] || app.initializeApp(FIREBASE_CONFIG);
         await auth.signInAnonymously(auth.getAuth(instance));
         fb = Object.assign({ database: db.getDatabase(instance) }, db);
         return fb;
@@ -2128,7 +2135,7 @@
         if (isLocalFile) { showAlert("Synchronisation indisponible", "Hébergez la page (ex : GitHub Pages) pour passer en ligne."); return; }
         syncBusy = true;
         try {
-            if (!document.getElementById('logoWrap').classList.contains('is-online')) {
+            if (!pdfMode && !document.getElementById('logoWrap').classList.contains('is-online')) {
                 const unsaved = currentSong && currentSong.content !== currentSong.savedContent;
                 if (unsaved && !(await askConfirm("Modifications non enregistrées", "Passer en ligne remplacera la chanson en cours. Continuer ?", "Continuer"))) return;
                 await loadOnlineSongs();
@@ -2184,17 +2191,18 @@
         box.append(syncEl('strong', { textContent: 'Synchronisation de groupe' }), input,
             button('Démarrer un groupe', () => enter()),
             button('Rejoindre un groupe', showGroups), list,
+            button('Rejoindre une playlist', () => showPlaylists(box, list, input)),
             button('Annuler', () => box.remove(), 'sync-cancel'));
         document.body.append(box);
         input.focus();
     }
 
-    function joinGroup(key, name, me) {
-        group = { key, name, me };
+    function joinGroup(key, name, me, path = 'groups/' + key) {
+        group = { key, name, me, path };
         const btn = document.getElementById('syncBtn');
         btn.classList.add('in-group');
         btn.title = `Envoyer ma chanson au groupe de ${name}`;
-        stopGroupListener = fb.onValue(fb.ref(fb.database, `groups/${key}/current`),
+        stopGroupListener = fb.onValue(fb.ref(fb.database, `${path}/current`),
             snap => receiveSong(snap.val()),
             err => showAlert("Synchronisation interrompue", err.message));
         syncToast(`Vous êtes dans le groupe de ${name}. Choisissez une chanson, puis touchez à nouveau l'icône pour la partager.`);
@@ -2206,13 +2214,15 @@
         const btn = document.getElementById('syncBtn');
         btn.classList.remove('in-group');
         btn.title = 'Synchroniser avec un groupe';
+        if (allSongs) { const all = allSongs; allSongs = null; if (all.length) setSongs(all); }
+        if (pdfMode) closePdf();
         syncToast('Vous avez quitté le groupe.');
     }
 
     async function shareSong() {
         if (!currentSong || !currentSong.filename) { syncToast('Choisissez d\'abord une chanson.'); return; }
         const { database, ref, update, serverTimestamp } = fb;
-        await update(ref(database, 'groups/' + group.key), {
+        await update(ref(database, group.path), {
             name: group.name,
             updatedAt: serverTimestamp(),
             current: { file: currentSong.filename, transposition: transpositionOffset, by: group.me, client: syncClientId, at: serverTimestamp() }
@@ -2233,6 +2243,336 @@
         renderSongContent();
         syncToast(`Chanson partagée par ${data.by}.`);
     }
+
+    // ---------- Recherche, carnets et playlists ----------
+    const CARNETS = ['chansons', 'zpevnik', 'agnes', 'pascal', 'veronika'];
+    const carnet = CARNETS.find(c => location.pathname.split('/').includes(c)) || 'chansons';
+    const version = ([...document.childNodes].find(n => n.nodeType === 8)?.textContent.match(/version ([\d.]+)/) || [])[1] || '';
+    let allSongs = null, picked = null;   // allSongs : carnet complet pendant une playlist ; picked : mode sélection
+
+    document.head.insertAdjacentHTML('beforeend', `<style>
+        #searchBar { display: flex; gap: .3rem; align-items: center; }
+        #searchBar input[type=search] { width: 9rem; min-width: 0; flex: 1; }
+        #searchBar input[type=search], #searchBar select { font-size: .85rem; padding: .35rem .5rem; border: 1px solid #94a3b8; border-radius: .75rem; background: transparent; color: inherit; }
+        #searchBar select option { color: #1e293b; }
+        #plBtn { padding: .35rem .5rem; border-radius: .75rem; background: #0ea5e9; color: #fff; }
+        #searchBtn svg { width: 1.5rem; height: 1.5rem; }
+        #results .logo-wrap:not(.is-online) { display: none; }
+        #plBtn.on { background: #f59e0b; }
+    </style>`);
+    const bar = syncEl('div', { id: 'searchBar' });
+    songSelect.after(bar);
+
+    const icon = d => `<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
+    const iconBtn = (d, title, onclick) => syncEl('button', { type: 'button', innerHTML: icon(d), title, onclick });
+    const results = syncEl('div', { id: 'results', className: 'hidden' });
+    const head = syncEl('div', { className: 'lib-head' });
+    const carnetSelect = syncEl('select', { title: 'Changer de carnet' });
+    CARNETS.forEach(c => carnetSelect.add(new Option(c, c, false, c === carnet)));
+    carnetSelect.onchange = () => { location.href = `https://luctartier.github.io/${carnetSelect.value}/`; };
+    const plBtn = iconBtn('M4 6h12M4 11h12M4 16h7M18 14v7M14.500 17.500h7', 'Playlist', () => playlistPressed());
+    plBtn.id = 'plBtn';
+    head.append(carnetSelect, syncEl('small', { textContent: 'v' + version }),
+        iconBtn('M12 15V4M7 9l5-5 5 5M5 20h14', 'Ouvrir un fichier', () => { hideResults(); fallbackFileInput.click(); }),
+        iconBtn('M3 6h6l2 2h10v11H3z', 'Ouvrir Dossier', () => { hideResults(); document.getElementById('pickFolderBtn').click(); }),
+        plBtn,
+        iconBtn('M6 6l12 12M18 6L6 18', 'Fermer', () => hideResults()));
+    const search = syncEl('input', { type: 'search', placeholder: 'Rechercher…' });
+    const rows = syncEl('div');
+    results.append(head, search, rows);
+    results.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape') hideResults(); });
+    document.body.append(results);
+    // La loupe prend la place des notes en haut à gauche ; le téléchargement passe dans la recherche
+    const logoWrap = document.getElementById('logoWrap');
+    const searchBtn = iconBtn('M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l4.5 4.5', 'Rechercher', () => { search.value = ''; showResults(); });
+    searchBtn.id = 'searchBtn';
+    searchBtn.className = 'bg-amber-500 text-white p-2 rounded-xl shadow-md shrink-0';
+    logoWrap.before(searchBtn);
+    head.prepend(logoWrap);
+    function hideResults() { results.classList.add('hidden'); }
+
+    document.head.insertAdjacentHTML('beforeend', `<style>
+        #searchBar button { font-size: .8rem; padding: .3rem .7rem; border: 1px solid #94a3b8; border-radius: .75rem; }
+        #results { position: fixed; inset: 0; z-index: 55; overflow-y: auto; padding: .5rem .75rem 3rem; background: #fff; color: #1e293b; }
+        .dark #results { background: #0f172a; color: #e2e8f0; }
+        #messageModal, #confirmModal { z-index: 70 !important; }
+        .lib-head { display: flex; align-items: center; gap: .25rem; }
+        .lib-head select { font: bold 2rem Georgia, serif; background: transparent; color: inherit; border: 0; max-width: 45vw; }
+        .lib-head select option { color: #1e293b; font-size: 1rem; }
+        .lib-head small { align-self: flex-end; opacity: .6; margin-right: auto; }
+        #results svg { width: 1.4rem; height: 1.4rem; }
+        #results button { padding: .5rem; flex: none; }
+        #plBtn.on { background: #f59e0b; color: #fff; border-radius: .75rem; }
+        #results input[type=search] { width: 100%; margin: .75rem 0 .25rem; padding: .5rem .75rem; border: 1px solid #64748b80; border-radius: .75rem; background: transparent; color: inherit; }
+        .lib-row { display: flex; align-items: center; gap: .5rem; min-height: 3.5rem; border-bottom: 1px solid #64748b50; }
+        .lib-row span { flex: 1; min-width: 0; cursor: pointer; overflow-wrap: anywhere; }
+        .lib-row span.size { flex: none; font-size: .8rem; opacity: .6; cursor: default; }
+        .lib-row input { width: 1.3rem; height: 1.3rem; margin: .5rem; }
+    </style>`);
+
+    const fold = t => t.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+    function showResults() {
+        const q = fold(search.value);
+        rows.textContent = '';
+        plBtn.classList.toggle('on', !!picked);
+        songsDatabase.filter(song => fold(songLabel(song)).includes(q)).forEach(song => {
+            const row = syncEl('div', { className: 'lib-row' });
+            let box;
+            const label = syncEl('span', { textContent: songLabel(song), onclick: async () => {
+                if (picked) { box.click(); return; }
+                hideResults(); search.value = '';
+                await selectSong(songsDatabase.indexOf(song));
+            } });
+            const bytes = new Blob([song.content]).size;
+            row.append(label, syncEl('span', { className: 'size', textContent: (bytes / 1024).toFixed(1).replace('.', ',') + ' Ko' }),
+                iconBtn('M12 4v11M7 10l5 5 5-5M5 20h14', 'Télécharger', () => downloadSongText(song)));
+            if (picked) {
+                box = syncEl('input', { type: 'checkbox', checked: picked.has(song.filename),
+                    onchange: () => box.checked ? picked.add(song.filename) : picked.delete(song.filename) });
+                row.append(box);
+            } else if (!allSongs) {
+                row.append(iconBtn('M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6', 'Retirer de la liste (jusqu\'au rechargement)', () => {
+                    if (songsDatabase.length < 2) return;
+                    songsDatabase.splice(songsDatabase.indexOf(song), 1);
+                    songsDatabase.forEach((x, i) => x._dbIndex = i);
+                    refreshSongSelect();
+                    if (song === currentSong) loadSong(songsDatabase[0]); else songSelect.value = String(currentSong._dbIndex);
+                    showResults();
+                }));
+            }
+            rows.append(row);
+        });
+        results.classList.remove('hidden');
+    }
+    search.oninput = showResults;
+
+    async function playlistPressed() {
+        if (allSongs) { hideResults(); syncToast('Quittez la playlist avant de la modifier.'); return; }
+        if (!picked) { picked = new Set(); plBtn.classList.add('on'); showResults(); return; }
+        if (picked.size) {
+            const name = (prompt(tr('Nom de la playlist')) || '').trim().slice(0, 40);
+            if (!name) return;   // la sélection est conservée
+            try {
+                await initFirebase();
+                await fb.set(fb.ref(fb.database, `playlists/${carnet}/${fbKey(name)}`), { name, files: [...picked], updatedAt: fb.serverTimestamp() });
+                syncToast(`Playlist « ${name} » enregistrée.`);
+            } catch (err) { showAlert('Enregistrement impossible', err.message || String(err)); return; }
+        }
+        picked = null; plBtn.classList.remove('on'); hideResults();
+    }
+    const fbKey = name => name.toLowerCase().replace(/[.#$\[\]\/]/g, '_');
+
+    async function showPlaylists(box, list, input) {
+        const me = input.value.trim();
+        if (!me) { input.focus(); return; }
+        list.textContent = 'Recherche des playlists…';
+        try {
+            const all = (await fb.get(fb.ref(fb.database, 'playlists/' + carnet))).val() || {};
+            list.textContent = Object.keys(all).length ? '' : 'Aucune playlist.';
+            Object.entries(all).forEach(([key, pl]) => list.append(syncEl('button', { type: 'button', textContent: pl.name, onclick: () => {
+                const songs = songsDatabase.filter(x => (pl.files || []).includes(x.filename));
+                if (!songs.length) { showAlert('Playlist vide', 'Aucune de ses chansons n\'est dans ce carnet.'); return; }
+                try { localStorage.setItem('songbook_prenom', me); } catch (e) {}
+                box.remove();
+                picked = null; plBtn.classList.remove('on');
+                allSongs = songsDatabase;
+                setSongs(songs);
+                joinGroup(key, pl.name, me, `playlists/${carnet}/${key}`);
+            } })));
+        } catch (err) { list.textContent = 'Erreur : ' + err.message; }
+    }
+
+    // En playlist, chansons.zip ne contient que ses chansons
+    document.getElementById('logoLink').addEventListener('click', async e => {
+        if (!allSongs || pdfMode) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        try {
+            if (!window.JSZip) await new Promise((ok, ko) => document.head.append(syncEl('script', { src: 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js', onload: ok, onerror: () => ko(new Error('JSZip indisponible')) })));
+            const zip = new JSZip();
+            for (const song of songsDatabase) {
+                const r = await fetch('Chansons/' + encodeURIComponent(song.filename));
+                if (!r.ok) throw new Error(song.filename);
+                zip.file(song.filename, await r.arrayBuffer());
+            }
+            const url = URL.createObjectURL(await zip.generateAsync({ type: 'blob' }));
+            syncEl('a', { href: url, download: 'chansons.zip' }).click();
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+        } catch (err) { showAlert('Téléchargement impossible', err.message); }
+    }, true);
+
+    // ---------- PDF en mode texte ----------
+    let pdfMode = false;
+    const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+    async function pdfToSongs(doc) {
+        const marks = [];
+        const walk = async list => { for (const o of list || []) {
+            if (o.items.length) { await walk(o.items); continue; }
+            const d = typeof o.dest === 'string' ? await doc.getDestination(o.dest) : o.dest;
+            if (d) marks.push({ title: o.title.trim(), page: await doc.getPageIndex(d[0]), y: d[3] ?? 1e4, lines: [], artist: '' });
+        } };
+        await walk(await doc.getOutline());
+        marks.sort((a, b) => a.page - b.page || b.y - a.y);
+        if (!marks.length) return [];
+        const chordTok = t => t.replace(/^([A-H][#b]?)mi/, '$1m');
+        let song = null, next = 0;
+        for (let p = marks[0].page; p < doc.numPages; p++) {
+            const page = await doc.getPage(p + 1);
+            const [, , width, height] = page.view;
+            const items = (await page.getTextContent()).items.filter(i => i.str.trim() && i.transform[5] > 45)
+                .map(i => ({ s: i.str, x: i.transform[4], y: i.transform[5], w: i.width, h: Math.hypot(i.transform[2], i.transform[3]) }));
+            const here = marks.filter(m => m.page === p);
+            // bandes délimitées par les titres situés au milieu de la page ; dans chaque bande : colonne gauche puis droite
+            const cuts = here.filter(m => m.y < height - 125).map(m => m.y + 4);
+            const tops = [1e5, ...cuts], heads = items.filter(i => i.h > 17);
+            const artists = heads.map(t => items.find(i => i.h <= 17 && Math.abs(i.x - t.x) < 8 && t.y - i.y > 4 && t.y - i.y < 28)).filter(Boolean);
+            for (let b = 0; b < tops.length; b++) {
+                if (b > 0 || (here[0] && here[0].y >= height - 125)) { song = marks[next++]; }
+                if (!song) continue;
+                const band = items.filter(i => i.y <= tops[b] && i.y > (tops[b + 1] ?? 0));
+                const artist = artists.find(a => band.includes(a));
+                if (artist && !song.artist) song.artist = artist.s.trim();
+                for (const right of [false, true]) {
+                    const col = band.filter(i => i.h <= 17 && !artists.includes(i) && (i.x >= width / 2 - 8) === right).sort((a, c) => c.y - a.y || a.x - c.x);
+                    const rows = [];
+                    for (const i of col) {
+                        const r = rows[rows.length - 1];
+                        if (r && Math.abs(r.y - i.y) < 3) r.items.push(i); else rows.push({ y: i.y, items: [i] });
+                    }
+                    let chords = null, lastY = null;
+                    const flush = () => { if (chords) song.lines.push(chords.map(c => c.t).join('  ')); chords = null; };
+                    for (const r of rows) {
+                        r.items.sort((a, c) => a.x - c.x);
+                        const xs = []; let text = '', end = null;
+                        for (const i of r.items) {
+                            if (end !== null && i.x - end > 2 && !text.endsWith(' ')) { text += ' '; xs.push(end); }
+                            for (let k = 0; k < i.s.length; k++) xs.push(i.x + i.w * k / i.s.length);
+                            text += i.s; end = i.x + i.w;
+                        }
+                        const words = [...text.matchAll(/\S+/g)].map(m => ({ t: chordTok(m[0]), x: xs[m.index] }));
+                        if (lastY !== null && lastY - r.y > 27) { flush(); song.lines.push(''); }
+                        lastY = r.y;
+                        if (isChordLine(words.map(w => w.t).join(' '))) { flush(); chords = words; continue; }
+                        if (chords) {
+                            let line = '';
+                            for (const c of chords) {
+                                let col2 = xs.findIndex(x => x >= c.x - 2);
+                                if (col2 < 0) col2 = text.length;
+                                line = line.padEnd(Math.max(col2, line.length ? line.length + 1 : 0)) + c.t;
+                            }
+                            song.lines.push(line); chords = null;
+                        }
+                        song.lines.push(text);
+                    }
+                    flush();
+                }
+            }
+        }
+        return marks.filter(m => m.lines.length).map((m, i) => ({ id: 'pdf' + i, filename: `${i + 1}. ${m.title}.txt`, title: m.title, artist: m.artist || 'Artiste inconnu', content: m.lines.join('\n') }));
+    }
+
+    const logoLink = document.getElementById('logoLink');
+    logoLink.insertAdjacentHTML('beforeend', '<svg id="logoMarks" style="display:none" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>');
+    function markIcon(on) {
+        const btn = document.getElementById('searchBtn');
+        btn.querySelector('path').setAttribute('d', on ? 'M4 6h16M4 12h16M4 18h10' : 'M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l4.5 4.5');
+        btn.title = tr(on ? 'Signets du PDF' : 'Rechercher');
+        document.getElementById('logoWrap').style.display = on ? 'none' : '';
+    }
+    logoLink.addEventListener('click', e => {
+        if (!pdfMode) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        search.value = ''; showResults();
+    }, true);
+    document.addEventListener('pointerdown', e => { if (pdfMode && logoLink.contains(e.target)) e.stopImmediatePropagation(); }, true);
+    function closePdf() { pdfMode = false; markIcon(false); }
+
+    async function openPdf(file) {
+        try {
+            if (!window.pdfjsLib) await new Promise((ok, ko) => document.head.append(syncEl('script', { src: PDFJS + 'pdf.min.js', onload: ok, onerror: () => ko(new Error('pdf.js')) })));
+            pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
+            const songs = await pdfToSongs(await pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise);
+            if (!songs.length) throw new Error(tr('Ce PDF doit contenir du texte et des signets.'));
+            if (group) leaveGroup();
+            const before = allSongs || songsDatabase;
+            allSongs = before; pdfMode = true; picked = null; plBtn.classList.remove('on');
+            markIcon(true);
+            setSongs(songs);
+            const name = file.name.normalize('NFC').replace(/\.pdf$/i, '').replace(/\s+/g, '');
+            if (isLocalFile) return;
+            await initFirebase();
+            const key = fbKey(name);
+            const ref = fb.ref(fb.database, `playlists/${carnet}/${key}`);
+            // update : conserve la chanson déjà partagée par les autres
+            await fb.update(ref, { name, files: songs.map(x => x.filename), updatedAt: fb.serverTimestamp() });
+            joinGroup(key, name, 'user' + String(crypto.getRandomValues(new Uint16Array(1))[0] % 10000).padStart(4, '0'), `playlists/${carnet}/${key}`);
+        } catch (err) { showAlert('PDF', err.message || String(err)); }
+    }
+
+    // ---------- Langues ----------
+    // [français, tchèque, anglais]
+    const TEXTS = [
+        ['Aucune chanson sélectionnée', 'Není vybrána žádná písnička', 'No song selected'],
+        ['Cliquer sur', 'Klikněte na', 'Click'], ['"Ouvrir Dossier"', '"Otevřít složku"', '"Open folder"'], ['ou', 'nebo', 'or'],
+        ['"En ligne"', '"Online"', '"Online"'], ['ou coller votre fichier.txt.', 'nebo vložte soubor .txt.', 'or paste your .txt file.'],
+        ['"Espace"', '"Mezerník"', '"Space"'], ['pour Défiler/Arrêter et', 'pro spuštění/zastavení rolování a', 'to scroll/stop and'], ['"Entrée"', '"Enter"', '"Enter"'], ['pour Accélérer/Revenir.', 'pro zrychlení/návrat.', 'to speed up/go back.'],
+        ['Songbook Guitare', 'Zpěvník na kytaru', 'Guitar Songbook'], ['Artiste inconnu', 'Neznámý interpret', 'Unknown artist'],
+        ['En ligne', 'Online', 'Online'], ['Ouvrir Dossier', 'Otevřít složku', 'Open folder'], ['Accords', 'Akordy', 'Chords'], ['Vitesse', 'Rychlost', 'Speed'], ['Colonne(s)', 'Sloupce', 'Column(s)'], ['Notation :', 'Notace:', 'Notation:'],
+        ['Aucun accord détecté.', 'Nebyly detekovány žádné akordy.', 'No chords detected.'],
+        ['Choisir une chanson', 'Vybrat písničku', 'Choose a song'], ['Enregistrer le texte modifié', 'Uložit upravený text', 'Save edited text'], ['Transposer (demi-tons)', 'Transponovat (půltóny)', 'Transpose (semitones)'], ['Taille du texte', 'Velikost textu', 'Text size'],
+        ['Ralentir', 'Zpomalit', 'Slower'], ['Défilement', 'Rolování', 'Scrolling'], ['Accélérer', 'Zrychlit', 'Faster'], ['Changer de thème', 'Změnit motiv', 'Change theme'], ['Plein écran', 'Celá obrazovka', 'Full screen'],
+        ['Télécharger les chansons zippées', 'Stáhnout písničky v ZIP', 'Download songs as ZIP'], ['Vous pouvez télécharger les chansons zippées en cliquant ici.', 'Zde si můžete stáhnout písničky v ZIP.', 'Click here to download the songs as a ZIP.'],
+        ['Synchroniser avec un groupe', 'Synchronizovat se skupinou', 'Sync with a group'], ['Synchronisation de groupe', 'Skupinová synchronizace', 'Group sync'], ['Votre prénom', 'Vaše jméno', 'Your first name'],
+        ['Démarrer un groupe', 'Založit skupinu', 'Start a group'], ['Rejoindre un groupe', 'Připojit se ke skupině', 'Join a group'], ['Rejoindre une playlist', 'Připojit se k playlistu', 'Join a playlist'], ['Annuler', 'Zrušit', 'Cancel'], ['Quitter', 'Odejít', 'Leave'],
+        ['Aucun groupe actif. Démarrez-en un.', 'Žádná aktivní skupina. Založte ji.', 'No active group. Start one.'], ['Aucune playlist.', 'Žádný playlist.', 'No playlist.'], ['Rechercher…', 'Hledat…', 'Search…'], ['Nom de la playlist', 'Název playlistu', 'Playlist name'],
+        ['Chanson partagée avec le groupe.', 'Písnička sdílena se skupinou.', 'Song shared with the group.'], ['Vous avez quitté le groupe.', 'Opustili jste skupinu.', 'You left the group.'], ["Choisissez d'abord une chanson.", 'Nejprve vyberte písničku.', 'Choose a song first.'],
+        ['Modifications non enregistrées', 'Neuložené změny', 'Unsaved changes'], ['Changer de chanson', 'Změnit písničku', 'Change song'], ['Continuer', 'Pokračovat', 'Continue'], ['Synchronisation impossible', 'Synchronizace selhala', 'Sync failed'],
+        ['Signets du PDF', 'Záložky PDF', 'PDF bookmarks'], ['Ce PDF doit contenir du texte et des signets.', 'PDF musí obsahovat text a záložky.', 'This PDF needs text and bookmarks.'], ['Ouvrir un PDF', 'Otevřít PDF', 'Open a PDF'], ['Rechercher', 'Hledat', 'Search'], ['Ouvrir un fichier', 'Otevřít soubor', 'Open a file'], ['Fermer', 'Zavřít', 'Close'], ['Changer de carnet', 'Změnit zpěvník', 'Change songbook'], ['Télécharger', 'Stáhnout', 'Download']
+    ];
+    let lang = (navigator.language || 'en').slice(0, 2).toLowerCase();
+    lang = lang === 'fr' ? 'fr' : ['cs', 'sk'].includes(lang) ? 'cz' : 'en';
+    try { lang = localStorage.getItem('songbook_lang') || lang; } catch (e) {}
+    const BY_FR = new Map(TEXTS.map(t => [t[0], t]));
+    function tr(fr) { const t = BY_FR.get(fr); return t ? t[{ fr: 0, cz: 1, en: 2 }[lang]] : fr; }
+    const originals = new WeakMap();   // nœud -> { attribut ou 'text' : texte français }
+    function translateOne(node, key, value, write) {
+        const o = originals.get(node) || {};
+        const fr = BY_FR.has(value.trim()) ? value.trim() : (o[key] && BY_FR.get(o[key]).includes(value.trim()) ? o[key] : null);
+        if (!fr) return;
+        o[key] = fr; originals.set(node, o);
+        const next = value.replace(value.trim(), () => tr(fr));
+        if (next !== value) write(next);
+    }
+    function translate(root) {
+        if (root.nodeType === 3) {
+            if (!root.parentElement?.closest('script,style')) translateOne(root, 'text', root.nodeValue, v => root.nodeValue = v);
+            return;
+        }
+        if (root.nodeType !== 1) return;
+        for (const a of ['title', 'placeholder', 'data-label', 'aria-label'])
+            if (root.hasAttribute(a)) translateOne(root, a, root.getAttribute(a), v => root.setAttribute(a, v));
+        root.childNodes.forEach(translate);
+    }
+    new MutationObserver(list => list.forEach(m => m.type === 'childList' ? m.addedNodes.forEach(translate) : translate(m.target)))
+        .observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['title', 'placeholder', 'data-label', 'aria-label'] });
+
+    const pdfButton = syncEl('button', { type: 'button', textContent: 'PDF', title: 'Ouvrir un PDF', className: 'bg-sky-500 text-white p-2 rounded-xl shadow-sm', onclick: () => fallbackFileInput.click() });
+    document.getElementById('syncBtn').after(pdfButton);
+    const note = document.querySelector('#songContainer svg');
+    if (note) {
+        const row = syncEl('div');
+        row.style.cssText = 'display:flex;justify-content:center;align-items:center;gap:.5rem;margin-bottom:1rem';
+        note.before(row);
+        note.style.margin = '0';
+        row.append(note);
+        [['Fr', 'fr'], ['Cz', 'cz'], ['En', 'en']].forEach(([label, code]) => row.append(syncEl('button', { type: 'button', textContent: label, className: 'bg-sky-500 text-white rounded-xl', onclick: () => {
+            lang = code; document.documentElement.lang = code === 'cz' ? 'cs' : code;
+            try { localStorage.setItem('songbook_lang', code); } catch (e) {}
+            translate(document.body);
+        } })));
+        row.querySelectorAll('button').forEach(b => b.style.cssText = 'font-size:.75rem;padding:.2rem .5rem');
+    }
+    document.documentElement.lang = lang === 'cz' ? 'cs' : lang;
+    translate(document.body);
 </script>
 </body>
 </html>
